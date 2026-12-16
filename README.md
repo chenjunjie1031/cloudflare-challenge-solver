@@ -10,7 +10,9 @@
   <a href="https://discord.gg/PQQUNm7CJa">Discord</a>
 </h1>
 
-# Free API (with Turnstile support)
+# Updated 16. December. 
+
+### Free API (with Turnstile support)
 
 I'm hosting a **free** API for solving Cloudflare challenge(s). It uses a newer version of this solver, that supports solving custom Turnstile deployments too.
 If that is something you'd wanna try or use, check out: [proofofbot.de](https://proofofbot.de/)
