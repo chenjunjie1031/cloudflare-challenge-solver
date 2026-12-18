@@ -10,7 +10,7 @@
   <a href="https://discord.gg/PQQUNm7CJa">Discord</a>
 </h1>
 
-# Updated 16. December. 
+# Being updated. 
 
 ### Free API (with Turnstile support)
 
