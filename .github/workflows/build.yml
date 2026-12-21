@@ -1,12 +1,12 @@
 name: Build Release
 
 on:
-  workflow_dispatch: # 允许在网页端手动触发
+  workflow_dispatch:
 
 jobs:
   build:
     strategy:
-      fail-fast: false # Windows 和 Linux 互不影响，一个挂了另一个继续编
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -26,6 +26,10 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Install Linux deps
         if: runner.os == 'Linux'
         run: |
@@ -40,7 +44,222 @@ jobs:
             "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           }
 
-      - name: Build release binary
+      - name: Pre-build v8 to fetch rusty_v8.lib (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release --target x86_64-pc-windows-msvc -p v8
+
+      - name: Build Windows ICU TimeZone Hook Shim
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          @'
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          # 1. 自动从源码检测 ICU 版本号（默认 icu_78）
+          icu_ver = "icu_78"
+          for rs in Path("src").rglob("*.rs"):
+              txt = rs.read_text(encoding="utf-8", errors="ignore")
+              m = re.search(r"__wrap__ZN6(icu_\d+)8TimeZone13createDefaultEv", txt)
+              if m:
+                  icu_ver = m.group(1)
+                  break
+          print(f"[hook] Detected ICU namespace: {icu_ver}")
+
+          # 2. 定位 rusty_v8.lib
+          v8_libs = sorted(Path("target").rglob("rusty_v8.lib"))
+          if not v8_libs:
+              sys.exit("[hook] ERROR: rusty_v8.lib not found under target/")
+          v8_lib = v8_libs[0]
+          print(f"[hook] Inspecting {v8_lib}")
+
+          # 3. 提取 rusty_v8.lib 中已定义的 ICU 符号（优先用 llvm-nm，回退 dumpbin）
+          llvm_nm = shutil.which("llvm-nm")
+          if not llvm_nm and Path(r"C:\Program Files\LLVM\bin\llvm-nm.exe").exists():
+              llvm_nm = r"C:\Program Files\LLVM\bin\llvm-nm.exe"
+
+          symbols = set()
+          if llvm_nm:
+              print(f"[hook] Scanning symbols with {llvm_nm}...")
+              proc = subprocess.Popen(
+                  [llvm_nm, "--defined-only", str(v8_lib)],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.DEVNULL,
+                  text=True,
+                  errors="ignore",
+              )
+              for line in proc.stdout:
+                  if icu_ver in line and ("TimeZone" in line or "UnicodeString" in line):
+                      parts = line.strip().split()
+                      if len(parts) >= 2 and parts[-1].startswith("?"):
+                          symbols.add(parts[-1])
+              proc.wait()
+          else:
+              print("[hook] Scanning symbols with dumpbin...")
+              proc = subprocess.Popen(
+                  ["dumpbin", "/NOLOGO", "/SYMBOLS", str(v8_lib)],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.DEVNULL,
+                  text=True,
+                  errors="ignore",
+              )
+              for line in proc.stdout:
+                  if icu_ver in line and "External" in line and "UNDEF" not in line and "|" in line:
+                      sym = line.split("|", 1)[1].strip().split()[0]
+                      if sym.startswith("?"):
+                          symbols.add(sym)
+              proc.wait()
+
+          def pick_symbol(exact_candidates, fallback_pred, name):
+              for c in exact_candidates:
+                  if c in symbols:
+                      print(f"[hook] Matched {name}: {c}")
+                      return c
+              for s in sorted(symbols):
+                  if fallback_pred(s):
+                      print(f"[hook] Fallback matched {name}: {s}")
+                      return s
+              print(f"[hook] ERROR: Could not find symbol for {name}. Related symbols found:")
+              for s in sorted(symbols):
+                  if "createDefault" in s or "createTimeZone" in s or "??0UnicodeString" in s or "??1UnicodeString" in s:
+                      print("  ", s)
+              sys.exit(1)
+
+          sym_create_default = pick_symbol(
+              [f"?createDefault@TimeZone@{icu_ver}@@SAPEAV12@XZ"],
+              lambda s: f"createDefault@TimeZone@{icu_ver}@@SA" in s,
+              "TimeZone::createDefault",
+          )
+          sym_create_tz = pick_symbol(
+              [f"?createTimeZone@TimeZone@{icu_ver}@@SAPEAV12@AEBVUnicodeString@2@@Z"],
+              lambda s: f"createTimeZone@TimeZone@{icu_ver}@@SA" in s and "UnicodeString" in s,
+              "TimeZone::createTimeZone",
+          )
+          sym_ustr_ctor = pick_symbol(
+              [
+                  f"??0UnicodeString@{icu_ver}@@QEAA@PEB_SH@Z",
+                  f"??0UnicodeString@{icu_ver}@@QEAA@PEB_WH@Z",
+                  f"??0UnicodeString@{icu_ver}@@QEAA@VConstChar16Ptr@1@H@Z",
+              ],
+              lambda s: s.startswith(f"??0UnicodeString@{icu_ver}@@QEAA@") and s.endswith("H@Z") and ("_S" in s or "_W" in s or "ConstChar16Ptr" in s),
+              "UnicodeString::UnicodeString(const char16_t*, int)",
+          )
+          sym_ustr_dtor = pick_symbol(
+              [f"??1UnicodeString@{icu_ver}@@UEAA@XZ"],
+              lambda s: s.startswith(f"??1UnicodeString@{icu_ver}@@"),
+              "UnicodeString::~UnicodeString()",
+          )
+
+          # 4. 在临时目录拉取 MinHook 并生成桥接 C 代码
+          work = Path(os.environ["RUNNER_TEMP"]) / "tzhook"
+          if work.exists():
+              shutil.rmtree(work)
+          work.mkdir(parents=True)
+
+          mh_dir = work / "minhook"
+          subprocess.run(
+              ["git", "clone", "--depth", "1", "https://github.com/TsudaKageyu/minhook.git", str(mh_dir)],
+              check=True,
+          )
+
+          c_code = f'''#include <windows.h>
+          #include <stdint.h>
+          #include "MinHook.h"
+
+          extern void* msvc_tz_createDefault(void);
+          extern void* msvc_tz_createTimeZone(const void* id);
+          extern void* msvc_ustr_ctor(void* self, const uint16_t* text, int32_t len);
+          extern void  msvc_ustr_dtor(void* self);
+
+          #pragma comment(linker, "/INCLUDE:{sym_create_default}")
+          #pragma comment(linker, "/INCLUDE:{sym_create_tz}")
+          #pragma comment(linker, "/INCLUDE:{sym_ustr_ctor}")
+          #pragma comment(linker, "/INCLUDE:{sym_ustr_dtor}")
+
+          #pragma comment(linker, "/ALTERNATENAME:msvc_tz_createDefault={sym_create_default}")
+          #pragma comment(linker, "/ALTERNATENAME:msvc_tz_createTimeZone={sym_create_tz}")
+          #pragma comment(linker, "/ALTERNATENAME:msvc_ustr_ctor={sym_ustr_ctor}")
+          #pragma comment(linker, "/ALTERNATENAME:msvc_ustr_dtor={sym_ustr_dtor}")
+
+          extern void* __wrap__ZN6{icu_ver}8TimeZone13createDefaultEv(void);
+
+          static void* (*g_orig_createDefault)(void) = NULL;
+
+          void* __real__ZN6{icu_ver}8TimeZone13createDefaultEv(void) {{
+              if (g_orig_createDefault) {{
+                  return g_orig_createDefault();
+              }}
+              return msvc_tz_createDefault();
+          }}
+
+          void* _ZN6{icu_ver}8TimeZone14createTimeZoneERKNS_13UnicodeStringE(const void* id) {{
+              return msvc_tz_createTimeZone(id);
+          }}
+
+          void* _ZN6{icu_ver}13UnicodeStringC1EPKDsi(void* self, const uint16_t* text, int32_t len) {{
+              return msvc_ustr_ctor(self, text, len);
+          }}
+
+          void _ZN6{icu_ver}13UnicodeStringD1Ev(void* self) {{
+              msvc_ustr_dtor(self);
+          }}
+
+          static void win_tz_hook_init(void) {{
+              if (MH_Initialize() == MH_OK) {{
+                  if (MH_CreateHook(
+                          (LPVOID)&msvc_tz_createDefault,
+                          (LPVOID)&__wrap__ZN6{icu_ver}8TimeZone13createDefaultEv,
+                          (LPVOID*)&g_orig_createDefault) == MH_OK) {{
+                      MH_EnableHook((LPVOID)&msvc_tz_createDefault);
+                  }}
+              }}
+          }}
+
+          #pragma section(".CRT$XCU", read)
+          extern void (* const win_tz_hook_init_ptr)(void);
+          __declspec(allocate(".CRT$XCU")) void (* const win_tz_hook_init_ptr)(void) = win_tz_hook_init;
+          #pragma comment(linker, "/INCLUDE:win_tz_hook_init_ptr")
+          '''
+
+          c_file = work / "win_tz_hook.c"
+          c_file.write_text(c_code, encoding="utf-8")
+
+          # 5. 编译并打包为 win_tz_hook.lib
+          src_files = [
+              str(mh_dir / "src" / "buffer.c"),
+              str(mh_dir / "src" / "hook.c"),
+              str(mh_dir / "src" / "trampoline.c"),
+              str(mh_dir / "src" / "hde" / "hde64.c"),
+              str(c_file),
+          ]
+          subprocess.run(
+              ["cl.exe", "/nologo", "/O2", "/MD", f"/I{mh_dir / 'include'}", "/c", *src_files],
+              cwd=work,
+              check=True,
+          )
+          objs = [str(p) for p in work.glob("*.obj")]
+          lib_out = work / "win_tz_hook.lib"
+          subprocess.run(
+              ["lib.exe", "/nologo", f"/OUT:{lib_out}", *objs],
+              cwd=work,
+              check=True,
+          )
+          print(f"[hook] Built {lib_out}")
+          '@ | Set-Content -Path "$env:RUNNER_TEMP\build_hook.py" -Encoding utf8
+
+          python "$env:RUNNER_TEMP\build_hook.py"
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C link-arg=$env:RUNNER_TEMP\tzhook\win_tz_hook.lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build release binary (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Build release binary (Linux)
+        if: runner.os == 'Linux'
         run: cargo build --release
 
       - name: Collect binaries (Windows)
@@ -48,7 +267,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist
-          Copy-Item -Path "target\release\*.exe","target\release\*.dll" -Destination "dist\" -ErrorAction SilentlyContinue
+          Copy-Item -Path "target\x86_64-pc-windows-msvc\release\*.exe","target\x86_64-pc-windows-msvc\release\*.dll" -Destination "dist\" -ErrorAction SilentlyContinue
           Get-ChildItem dist
 
       - name: Collect binaries (Linux)
